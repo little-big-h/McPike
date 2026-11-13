@@ -40,4 +40,8 @@ Like BOSS, the `libmicrohttpd` 0.9.77 and `nlohmann/json` 3.11.3 dependencies ar
 Protocol version: `2024-11-05`
 Single tool: `evaluate` with one required string argument `expression`.
 
+McPike answers two print commands itself, before BOSS sees them, so they never wait for the monitor's approval. Each command changes the output of every client until the next command or a restart:
+- `(PrintCompact On)` prints results on one line with `sexp_write_to_string`; `(PrintCompact Off)` (the default) prints them with BOSS's `boss-print`.
+- `(PrintPrecision <digits>)` rounds every float in a result to that many digits after the decimal point (0 to 17); `(PrintPrecision Full)` (the default) stops rounding. Strings keep their digits.
+
 The on-demand launchd instance is discoverable via Bonjour/mDNS as `_mcp._tcp.local` (port 5080, loopback-only). Note that Claude has no native mDNS discovery, so register it with a fixed URL: `claude mcp add --transport http mcpike http://localhost:5080/mcp`.

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <pthread.h>
+#include <sstream>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -223,6 +225,10 @@ std::string handleMCPRequest(std::string const& jsonBody, Evaluator const& evalu
                                              .value_or(engineDescriptionResult.text);
     tool["description"] = std::string(R"(Evaluate a BOSS expression and return the result.
 
+# Output size
+
+By default, results are pretty-printed and floats keep full precision. Send `(PrintCompact On)` to print each result on one line without indentation, and `(PrintPrecision <digits>)` to round floats to that many digits after the decimal point. `(PrintCompact Off)` and `(PrintPrecision Full)` restore the defaults. These settings apply to every client of this server until it restarts.
+
 # Engines and their operators
 
 Note that this list is likely long and will be truncated at 2Kb length. To Get the full list, send the expression `(GetEngineDescription)` for evaluation.
@@ -273,6 +279,143 @@ struct PathNode {
   std::vector<size_t> children; // indices into the owning pool
 };
 
+/// Converts a chibi datum into a BOSS expression with BOSS's own convert-to-boss-expression, so
+/// that McPike can apply BOSS's pattern matching to it. Returns std::nullopt when the conversion
+/// raises.
+std::optional<boss::Expression> convertToBOSSExpression(sexp ctx, sexp env, sexp datum) {
+  sexp_gc_var2(converter, converted);
+  sexp_gc_preserve2(ctx, converter, converted);
+  converter =
+      sexp_env_ref(ctx, env, sexp_intern(ctx, "convert-to-boss-expression", -1), SEXP_FALSE);
+  converted = sexp_list1(ctx, datum);
+  converted = sexp_apply(ctx, converter, converted);
+  auto expression = std::optional<boss::Expression> {};
+  if(!sexp_exceptionp(converted))
+    expression = std::move(static_cast<BOSSExpression*>(sexp_cpointer_value(converted))->delegate);
+  sexp_gc_release2(ctx);
+  return expression;
+}
+
+/// @brief Print settings that a client switches with (PrintCompact On|Off) and
+///        (PrintPrecision <digits>|Full) to reduce the size of printed results.
+///
+/// One instance serves every worker thread, because McPike keeps no MCP session that could
+/// hold the settings of a single client.
+class OutputFormat {
+public:
+  /// @return the reply when @p datum is a print command, std::nullopt for any other datum.
+  std::optional<boss::EvalResult> applyCommand(boss::Expression&& command) {
+    using namespace boss::utilities;
+    using namespace boss::utilities::experimental;
+    using namespace boss::utilities::experimental::sentinel;
+    auto reply = std::optional<boss::EvalResult> {};
+    auto const succeed = [&reply](boss::Expression&& echo) -> boss::Expression {
+      reply = boss::EvalResult {false, (std::ostringstream() << echo).str()};
+      return std::move(echo);
+    };
+    auto const fail = [&reply](std::string message) -> boss::Expression {
+      reply = boss::EvalResult {true, message};
+      return message;
+    };
+    // The handlers record their reply in reply, so the transformed expression is not needed.
+    static_cast<void>(
+        std::move(command) < "PrintCompact"_("On"_) >=
+        [&](auto&&...) {
+          compact = true;
+          return succeed("PrintCompact"_("On"_));
+        } < "PrintCompact"_("Off"_) >=
+        [&](auto&&...) {
+          compact = false;
+          return succeed("PrintCompact"_("Off"_));
+        } < "PrintCompact"_(Any_) >=
+        [&](auto&&...) { return fail("PrintCompact takes On or Off"); } <
+        "PrintPrecision"_("Full"_) >=
+        [&](auto&&...) {
+          digitsAfterPoint = fullPrecision;
+          return succeed("PrintPrecision"_("Full"_));
+        } < "PrintPrecision"_(Integer_) >=
+        [&](auto, auto dynamics, auto) {
+          // convert-to-boss-expression makes every integer in the int32 range an int32.
+          auto const digits = std::holds_alternative<std::int32_t>(dynamics[0])
+                                  ? std::get<std::int32_t>(dynamics[0])
+                                  : -1;
+          if(digits < 0 || digits > maximumDigitsAfterPoint)
+            return fail(precisionUsage);
+          digitsAfterPoint = digits;
+          return succeed("PrintPrecision"_(digits));
+        } < "PrintPrecision"_(Any_) >= [&](auto&&...) { return fail(precisionUsage); });
+    return reply;
+  }
+
+  /// Prints @p result on one line when compact, else with boss-print, after rounding its
+  /// flonums to the chosen digits after the decimal point.
+  std::string print(sexp ctx, sexp env, sexp result) const {
+    if(result == SEXP_VOID)
+      return {};
+    sexp_gc_var3(rounded, printProcedure, text);
+    sexp_gc_preserve3(ctx, rounded, printProcedure, text);
+    rounded = result;
+    if(auto const digits = digitsAfterPoint.load(); digits != fullPrecision)
+      rounded = withRoundedFlonums(ctx, rounded, std::pow(10.0, digits));
+    text = SEXP_FALSE;
+    if(!compact) {
+      printProcedure = sexp_env_ref(ctx, env, sexp_intern(ctx, "boss-print", -1), SEXP_FALSE);
+      if(sexp_procedurep(printProcedure)) {
+        text = sexp_list1(ctx, rounded);
+        text = sexp_apply(ctx, printProcedure, text);
+      }
+    }
+    // boss-print may be missing or may raise; its result is usable only as a string.
+    if(!sexp_stringp(text))
+      text = sexp_write_to_string(ctx, rounded);
+    auto printed = std::string {sexp_string_data(text), sexp_string_size(text)};
+    sexp_gc_release3(ctx);
+    return printed;
+  }
+
+  static std::string printException(sexp ctx, sexp exception) {
+    sexp_gc_var2(port, text);
+    sexp_gc_preserve2(ctx, port, text);
+    port = sexp_open_output_string(ctx);
+    sexp_print_exception(ctx, exception, port);
+    text = sexp_get_output_string(ctx, port);
+    auto printed = std::string {sexp_string_data(text), sexp_string_size(text)};
+    sexp_gc_release2(ctx);
+    return printed;
+  }
+
+private:
+  static constexpr auto fullPrecision = sexp_sint_t {-1};
+  // A double carries at most 17 significant decimal digits.
+  static constexpr auto maximumDigitsAfterPoint = sexp_sint_t {17};
+  inline static auto const precisionUsage =
+      "PrintPrecision takes Full or a digit count from 0 to " +
+      std::to_string(maximumDigitsAfterPoint);
+
+  /// Replaces every flonum in @p datum with that flonum rounded to a multiple of 1 / @p scale.
+  /// Rounds the elements of lists and vectors in place and returns @p datum, or returns a new
+  /// flonum when @p datum is itself a flonum.
+  static sexp withRoundedFlonums(sexp ctx, sexp datum, double scale) {
+    if(sexp_flonump(datum)) {
+      auto const scaled = sexp_flonum_value(datum) * scale;
+      // From 2^53 on, a double has no fractional digits left to round away.
+      if(!std::isfinite(scaled) || std::abs(scaled) >= 0x1p53)
+        return datum;
+      return sexp_make_flonum(ctx, std::round(scaled) / scale);
+    }
+    for(auto cell = datum; sexp_pairp(cell); cell = sexp_cdr(cell))
+      sexp_car(cell) = withRoundedFlonums(ctx, sexp_car(cell), scale);
+    if(sexp_vectorp(datum))
+      for(auto index = sexp_uint_t {0}; index < sexp_vector_length(datum); ++index)
+        sexp_vector_data(datum)[index] =
+            withRoundedFlonums(ctx, sexp_vector_data(datum)[index], scale);
+    return datum;
+  }
+
+  std::atomic<bool> compact {false};
+  std::atomic<sexp_sint_t> digitsAfterPoint {fullPrecision};
+} outputFormat;
+
 /// @brief Per-worker-thread chibi-scheme context for evaluating BOSS expressions.
 ///
 /// Under BOSS's build flags chibi's heap and symbol table are per-context
@@ -286,6 +429,37 @@ struct WorkerContext {
   boss::BossContextGuard guard {boss::initialize_boss_context()};
   sexp context() const { return guard.ctx; }
   sexp environment() const { return guard.ctx != nullptr ? sexp_context_env(guard.ctx) : nullptr; }
+
+  /// Evaluates @p expression, unless it is a print command, and prints the result in the
+  /// output format that the clients chose.
+  boss::EvalResult evaluate(std::string const& expression) const {
+    auto const ctx = context();
+    if(ctx == nullptr)
+      return {true, "failed to initialise a BOSS context for this worker thread"};
+    auto const source = boss::preprocessUnicodeEscapes(expression);
+    // convert-to-boss-expression passes strings to BOSS as char const*, which would cut the
+    // string off at the NUL.
+    if(boss::containsNulEscape(source))
+      return {true, "strings containing U+0000 are rejected because BOSS's C string API "
+                    "would truncate them at the NUL"};
+    sexp_gc_var3(port, datum, result);
+    sexp_gc_preserve3(ctx, port, datum, result);
+    datum = sexp_c_string(ctx, source.c_str(), -1);
+    port = sexp_open_input_string(ctx, datum);
+    datum = sexp_read(ctx, port);
+    auto evaluation = std::optional<boss::EvalResult> {};
+    if(!sexp_exceptionp(datum))
+      if(auto command = convertToBOSSExpression(ctx, environment(), datum))
+        evaluation = outputFormat.applyCommand(std::move(*command));
+    if(!evaluation) {
+      result = sexp_exceptionp(datum) ? datum : boss::eval_expr(ctx, environment(), datum);
+      evaluation = sexp_exceptionp(result)
+                       ? boss::EvalResult {true, OutputFormat::printException(ctx, result)}
+                       : boss::EvalResult {false, outputFormat.print(ctx, environment(), result)};
+    }
+    sexp_gc_release3(ctx);
+    return *evaluation;
+  }
 };
 
 /// The current worker thread's lazily-created BOSS context. Shared by the MCP (string)
@@ -354,22 +528,18 @@ std::optional<std::pair<sexp, sexp>> matchWrapper(sexp ctx, sexp datum, char con
  * A (ContentType "<media type>" <result>) wrapper sets the response's
  * Content-Type and is otherwise transparent. A (Binary :spans <bytevector>...) result is returned
  * as its span bytevectors concatenated verbatim (raw binary); anything else is serialised to text
- * via boss-print. The text/error tail mirrors boss::evaluate_expression (keep them in sync);
- * boss::eval_expr wraps the datum in (boss-eval ...), exactly as the string path does after
- * sexp_read.
+ * in the output format that the clients chose (see OutputFormat). boss::eval_expr wraps the
+ * datum in (boss-eval ...), exactly as the string path does after sexp_read.
  */
-DatumResult evaluateDatum(sexp ctx, sexp env, sexp datum, bool pretty = true) {
+DatumResult evaluateDatum(sexp ctx, sexp env, sexp datum) {
   boss::concurrency::ConcurrencyTripwire const tripwire(ctx, "evaluateDatum");
-  sexp_gc_var4(result, out_port, result_str, arg_list);
-  sexp_gc_preserve4(ctx, result, out_port, result_str, arg_list);
+  sexp_gc_var1(result);
+  sexp_gc_preserve1(ctx, result);
   result = boss::eval_expr(ctx, env, datum);
 
   if(sexp_exceptionp(result)) {
-    out_port = sexp_open_output_string(ctx);
-    sexp_print_exception(ctx, result, out_port);
-    result_str = sexp_get_output_string(ctx, out_port);
-    auto text = std::string {sexp_string_data(result_str), sexp_string_size(result_str)};
-    sexp_gc_release4(ctx);
+    auto text = OutputFormat::printException(ctx, result);
+    sexp_gc_release1(ctx);
     return {true, false, std::move(text)};
   }
 
@@ -381,16 +551,10 @@ DatumResult evaluateDatum(sexp ctx, sexp env, sexp datum, bool pretty = true) {
   }
 
   if(sexp_pairp(result) && sexp_car(result) == sexp_intern(ctx, "Binary", -1)) {
-    sexp_gc_var3(convert, args, bossObj);
-    sexp_gc_preserve3(ctx, convert, args, bossObj);
-    convert =
-        sexp_env_ref(ctx, env, sexp_intern(ctx, "convert-to-boss-expression", -1), SEXP_FALSE);
-    args = sexp_list1(ctx, result);
-    bossObj = sexp_apply(ctx, convert, args);
+    auto const binary = convertToBOSSExpression(ctx, env, result);
     auto bytes = std::string {};
     auto const& complex =
-        std::get<boss::ComplexExpression>(static_cast<boss::Expression::SuperType const&>(
-            static_cast<BOSSExpression*>(sexp_cpointer_value(bossObj))->delegate));
+        std::get<boss::ComplexExpression>(static_cast<boss::Expression::SuperType const&>(*binary));
     for(auto const& spanArgument : complex.getSpanArguments())
       std::visit(
           [&bytes](auto const& span) {
@@ -401,24 +565,12 @@ DatumResult evaluateDatum(sexp ctx, sexp env, sexp datum, bool pretty = true) {
                            span.size() * sizeof(ElementType));
           },
           spanArgument);
-    sexp_gc_release3(ctx);
-    sexp_gc_release4(ctx);
+    sexp_gc_release1(ctx);
     return {false, true, std::move(bytes), std::move(contentType)};
   }
 
-  auto text = std::string {};
-  if(result != SEXP_VOID) {
-    if(pretty) {
-      sexp const print_proc =
-          sexp_env_ref(ctx, env, sexp_intern(ctx, "boss-print", -1), SEXP_FALSE);
-      arg_list = sexp_list1(ctx, result);
-      result_str = sexp_apply(ctx, print_proc, arg_list);
-    } else {
-      result_str = sexp_write_to_string(ctx, result);
-    }
-    text = std::string {sexp_string_data(result_str), sexp_string_size(result_str)};
-  }
-  sexp_gc_release4(ctx);
+  auto text = outputFormat.print(ctx, env, result);
+  sexp_gc_release1(ctx);
   return {false, false, std::move(text), std::move(contentType)};
 }
 
@@ -1148,10 +1300,7 @@ int main(int argc, char** argv) {
 
   runServer(
       [](std::string const& expression) -> boss::EvalResult {
-        auto& worker = currentWorker();
-        if(worker.context() == nullptr)
-          return {true, "failed to initialise a BOSS context for this worker thread"};
-        return boss::evaluate_expression(worker.context(), worker.environment(), expression);
+        return currentWorker().evaluate(expression);
       },
       port);
   return 0;
