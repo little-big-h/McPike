@@ -96,6 +96,9 @@ build/McPike --port 5081 # listens on another port
 
 The MCP endpoint is `POST http://localhost:5080/mcp`.
 
+To restart a McPike that you started from a shell, stop it with Ctrl+C (or `kill`, which sends
+SIGTERM) and start it again.
+
 ## Starting McPike on demand with launchd (macOS)
 
 On macOS, CMake writes a launchd agent to `build/uk.lsds.boss.mcpike.plist`. CMake fills in the
@@ -129,17 +132,40 @@ that read local mail or files. Enable this option only on a network whose hosts 
    launchctl print gui/$(id -u)/uk.lsds.boss.mcpike
    ```
 
-After each rebuild, restart the agent so that launchd starts the new binary. Copy the plist
-again first if you changed the port or moved the build directory:
+### Restarting McPike
+
+McPike keeps running after a rebuild, so it serves results from the old binary until it
+restarts. Restart it in one of two ways, depending on what changed.
+
+If only `build/McPike` changed, ask launchd to stop McPike and start it again:
+
+```sh
+launchctl kickstart -k gui/$(id -u)/uk.lsds.boss.mcpike
+```
+
+`launchctl kickstart -k` stops the running McPike process and starts the new binary at once,
+without waiting for a client to connect. `launchctl print gui/$(id -u)/uk.lsds.boss.mcpike` then
+shows a new `pid`.
+
+If the plist changed (a different port, `MCPIKE_LAUNCHD_ALL_INTERFACES`, or a moved build
+directory), launchd must read the plist again. Unload the agent, copy the new plist and load the
+agent:
 
 ```sh
 launchctl bootout gui/$(id -u)/uk.lsds.boss.mcpike
+cp build/uk.lsds.boss.mcpike.plist ~/Library/LaunchAgents/
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/uk.lsds.boss.mcpike.plist
 ```
 
 `launchctl bootout` can return before McPike has exited. If `launchctl bootstrap` then fails, wait
 until `launchctl print gui/$(id -u)/uk.lsds.boss.mcpike` no longer finds the agent and run
 `launchctl bootstrap` again.
+
+Either way, the restart ends every query that MonitoringEngine is holding for approval, so the
+clients that sent those queries receive no result. McPike also forgets `PrintCompact` and `PrintPrecision` and returns to
+the defaults.
+
+### Removing the agent
 
 To remove the agent, run `launchctl bootout gui/$(id -u)/uk.lsds.boss.mcpike` and delete
 `~/Library/LaunchAgents/uk.lsds.boss.mcpike.plist`.
