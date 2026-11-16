@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  On-demand MCP server for BOSS, activated by launchd when a client connects to port @MCPIKE_LAUNCHD_PORT@.
+
+  CMake fills in this template and writes the result to
+  <build directory>/uk.lsds.boss.mcpike.plist.
+
+  Installation (README.md describes each step):
+    cp <build directory>/uk.lsds.boss.mcpike.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/uk.lsds.boss.mcpike.plist
+
+  Uninstallation:
+    launchctl bootout gui/$(id -u)/uk.lsds.boss.mcpike
+    rm ~/Library/LaunchAgents/uk.lsds.boss.mcpike.plist
+
+  MCP endpoint: http://localhost:@MCPIKE_LAUNCHD_PORT@/mcp
+
+  mDNS discovery: launchd advertises the listening socket over multicast DNS
+  (Bonjour) as _mcp._tcp.local, even while the process is dormant. Browse and
+  resolve it with:
+    dns-sd -B _mcp._tcp
+    dns-sd -L "<ComputerName>" _mcp._tcp local
+  launchd advertises the service on the LAN either way. With SockNodeName
+  127.0.0.1, only programs on this Mac can connect; with 0.0.0.0, every host
+  that reaches one of this Mac's IPv4 addresses can connect.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>uk.lsds.boss.mcpike</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>$<TARGET_FILE:McPike></string>
+	</array>
+
+	<!-- launchd creates a TCP socket on port @MCPIKE_LAUNCHD_PORT@ and starts McPike on first connection. -->
+	<key>Sockets</key>
+	<dict>
+		<key>Listeners</key>
+		<dict>
+			<key>SockFamily</key>
+			<string>IPv4</string>
+			<key>SockNodeName</key>
+			<string>@MCPIKE_LAUNCHD_ADDRESS@</string>
+			<key>SockServiceName</key>
+			<string>@MCPIKE_LAUNCHD_PORT@</string>
+			<key>SockType</key>
+			<string>stream</string>
+			<!-- Advertise this socket over multicast DNS as _mcp._tcp.local.
+			     The _tcp transport is inferred from SockType=stream. -->
+			<key>Bonjour</key>
+			<string>mcp</string>
+		</dict>
+	</dict>
+
+	<key>WorkingDirectory</key>
+	<string>$<TARGET_FILE_DIR:McPike></string>
+	<key>StandardErrorPath</key>
+	<string>/tmp/boss-mcp-error.log</string>
+	<key>StandardOutPath</key>
+	<string>/tmp/boss-mcp-out.log</string>
+</dict>
+</plist>

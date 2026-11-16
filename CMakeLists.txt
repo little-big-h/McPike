@@ -164,4 +164,23 @@ if(UNIX AND NOT APPLE)
 endif()
 
 install(TARGETS McPike RUNTIME DESTINATION bin)
-install(DIRECTORY launchd DESTINATION share/McPike)
+
+if(APPLE)
+  set(MCPIKE_LAUNCHD_PORT 5080 CACHE STRING
+    "Port on which the generated launchd agent listens and starts McPike")
+  option(MCPIKE_LAUNCHD_ALL_INTERFACES
+    "Make the generated launchd agent accept connections on every IPv4 address, not only on 127.0.0.1"
+    OFF)
+  if(MCPIKE_LAUNCHD_ALL_INTERFACES)
+    set(MCPIKE_LAUNCHD_ADDRESS 0.0.0.0)
+  else()
+    set(MCPIKE_LAUNCHD_ADDRESS 127.0.0.1)
+  endif()
+  # configure_file fills in the port and address; file(GENERATE) then fills in the
+  # McPike binary's path, which only the generator knows.
+  configure_file(launchd/uk.lsds.boss.mcpike.plist.in
+    ${CMAKE_BINARY_DIR}/launchd/uk.lsds.boss.mcpike.plist.in @ONLY)
+  file(GENERATE
+    OUTPUT ${CMAKE_BINARY_DIR}/uk.lsds.boss.mcpike.plist
+    INPUT ${CMAKE_BINARY_DIR}/launchd/uk.lsds.boss.mcpike.plist.in)
+endif()
